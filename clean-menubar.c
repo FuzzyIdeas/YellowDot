@@ -33,14 +33,22 @@ static int read4(mach_port_t task, mach_vm_address_t addr, uint32_t *out) {
     return 0;
 }
 
+// 0 = written and re-protected, 1 = write failed (nothing changed),
+// 2 = written but re-protect failed (page left writable and non-executable).
 static int write4(mach_port_t task, mach_vm_address_t addr, uint32_t val) {
     mach_vm_address_t page = addr & ~0x3FFFULL;
     kern_return_t kr = mach_vm_protect(task, page, 0x4000, FALSE,
         VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    if (kr) return kr;
+    if (kr) return 1;
     kr = mach_vm_write(task, addr, (vm_offset_t)&val, 4);
-    if (kr) return kr;
-    return mach_vm_protect(task, page, 0x4000, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr) return 1;
+    for (int i = 0; i < 3; i++) {
+        if (mach_vm_protect(task, page, 0x4000, FALSE,
+                VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS)
+            return 0;
+        usleep(1000);
+    }
+    return 2;
 }
 
 static int apply(mach_port_t task, mach_vm_address_t addr,
@@ -60,11 +68,18 @@ static int apply(mach_port_t task, mach_vm_address_t addr,
         fprintf(stderr, "  %s: unexpected value 0x%08x, skipping.\n", name, current);
         return 1;
     }
-    if (write4(task, addr, target)) { fprintf(stderr, "  %s: write failed.\n", name); return 1; }
+
+    int wr = write4(task, addr, target);
+    if (wr == 1) { fprintf(stderr, "  %s: write failed.\n", name); return 1; }
 
     uint32_t verify;
     read4(task, addr, &verify);
     if (verify != target) { fprintf(stderr, "  %s: verification failed.\n", name); return 1; }
+
+    if (wr == 2) {
+        fprintf(stderr, "  %s: patched, but re-protect failed; page left writable and non-executable.\n", name);
+        return 1;
+    }
 
     printf("  %s: %s.\n", name, revert ? "restored" : "hidden");
     return 0;
@@ -164,36 +179,47 @@ static mach_vm_address_t dot_addr(mach_port_t task) {
     uint64_t sl_base = (uint64_t)info.dli_fbase;
 
     uint64_t search_start = sl_base + 0x20000;
-    uint64_t search_len = 0x60000;
+    uint64_t search_end;
 
-    vm_offset_t data; mach_msg_type_number_t cnt;
-    if (mach_vm_read(task, search_start, search_len, &data, &cnt) != KERN_SUCCESS) {
-        fprintf(stderr, "Cannot read SkyLight.\n");
-        return 0;
-    }
+    // Scan up to the real end of SkyLight's __TEXT, so a function that moved
+    // past the old fixed window is still found. Fall back to a wide window.
+    uint64_t t_start, t_end;
+    pid_t ws_pid = find_pid("WindowServer");
+    if (ws_pid && vmmap_text(ws_pid, "SkyLight", &t_start, &t_end) && t_end > search_start)
+        search_end = t_end;
+    else
+        search_end = search_start + 0x200000;
 
-    uint32_t *insns = (uint32_t *)data;
-    int n = cnt / 4;
+    const uint64_t CHUNK = 0x100000, OVERLAP = 0x1000;
     mach_vm_address_t best = 0;
 
-    for (int i = 0; i < n - 10; i++) {
-        uint32_t first = insns[i];
-        if (first != DOT_ORIGINAL && first != DOT_PATCHED) continue;
-        int match = 1;
-        for (int j = 1; j < DOT_PROLOGUE_LEN; j++) {
-            if (insns[i + j] != dot_prologue[j]) { match = 0; break; }
-        }
-        if (!match) continue;
+    for (uint64_t pos = search_start; pos < search_end && !best; pos += CHUNK - OVERLAP) {
+        uint64_t len = search_end - pos;
+        if (len > CHUNK) len = CHUNK;
 
-        uint32_t i24 = insns[i + 6];
-        uint32_t i28 = insns[i + 7];
-        if (((i24 & 0x9F000000) == 0x90000000) && ((i28 & 0xFFC00000) == 0xF9400000)) {
-            best = search_start + i * 4;
-            break;
+        vm_offset_t data; mach_msg_type_number_t cnt;
+        if (mach_vm_read(task, pos, len, &data, &cnt) != KERN_SUCCESS) continue;
+
+        uint32_t *insns = (uint32_t *)data;
+        int n = cnt / 4;
+        for (int i = 0; i < n - 10; i++) {
+            uint32_t first = insns[i];
+            if (first != DOT_ORIGINAL && first != DOT_PATCHED) continue;
+            int match = 1;
+            for (int j = 1; j < DOT_PROLOGUE_LEN; j++) {
+                if (insns[i + j] != dot_prologue[j]) { match = 0; break; }
+            }
+            if (!match) continue;
+
+            uint32_t i24 = insns[i + 6];
+            uint32_t i28 = insns[i + 7];
+            if (((i24 & 0x9F000000) == 0x90000000) && ((i28 & 0xFFC00000) == 0xF9400000)) {
+                best = pos + (uint64_t)i * 4;
+                break;
+            }
         }
+        mach_vm_deallocate(mach_task_self(), data, cnt);
     }
-
-    mach_vm_deallocate(mach_task_self(), data, cnt);
 
     if (!best) {
         fprintf(stderr, "Dot target not found in SkyLight.\n");
@@ -263,13 +289,21 @@ static int ax_set(int suppress) {
                "AX_TRANSPARENCY_INDICATOR 2>/dev/null");
     }
 
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd),
-        "su \"$(stat -f %%Su /dev/console)\" -c '"
-        "defaults -currentHost write com.apple.accessibility.AXVisualSupportAgent "
-        "\"NSStatusItem VisibleCC Item-0\" -bool %s"
-        "'", suppress ? "false" : "true");
-    system(cmd);
+    char user[128] = {0};
+    FILE *uf = popen("stat -f %Su /dev/console", "r");
+    if (uf) { if (fscanf(uf, "%127s", user) != 1) user[0] = '\0'; pclose(uf); }
+
+    if (user[0] && strcmp(user, "root") != 0) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd),
+            "su \"%s\" -c '"
+            "defaults -currentHost write com.apple.accessibility.AXVisualSupportAgent "
+            "\"NSStatusItem VisibleCC Item-0\" -bool %s"
+            "'", user, suppress ? "false" : "true");
+        system(cmd);
+    } else {
+        printf("  AX indicator (per-user item): no logged-in user, skipped.\n");
+    }
 
     system("killall AXVisualSupportAgent 2>/dev/null");
 
@@ -280,9 +314,31 @@ static int ax_set(int suppress) {
 static int ax_status(void) {
     FILE *f = popen("defaults read /Library/Preferences/FeatureFlags/Domain/TCC "
                      "AX_TRANSPARENCY_INDICATOR 2>/dev/null | grep -c 'Enabled = 0'", "r");
-    int hidden = 0;
-    if (f) { fscanf(f, "%d", &hidden); pclose(f); }
-    printf("  AX indicator: %s\n", hidden ? "HIDDEN" : "visible (original)");
+    int flag_hidden = 0;
+    if (f) { if (fscanf(f, "%d", &flag_hidden) != 1) flag_hidden = 0; pclose(f); }
+
+    char user[128] = {0};
+    FILE *uf = popen("stat -f %Su /dev/console", "r");
+    if (uf) { if (fscanf(uf, "%127s", user) != 1) user[0] = '\0'; pclose(uf); }
+
+    int item_hidden = -1;   // -1 = unknown (no logged-in user)
+    if (user[0] && strcmp(user, "root") != 0) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd),
+            "su \"%s\" -c 'defaults -currentHost read "
+            "com.apple.accessibility.AXVisualSupportAgent "
+            "\"NSStatusItem VisibleCC Item-0\" 2>/dev/null'", user);
+        FILE *cf = popen(cmd, "r");
+        if (cf) {
+            char out[64] = {0};
+            if (fscanf(cf, "%63s", out) == 1) item_hidden = (strcmp(out, "0") == 0);
+            pclose(cf);
+        }
+    }
+
+    printf("  AX indicator: feature flag %s, per-user item %s\n",
+           flag_hidden ? "HIDDEN" : "visible",
+           item_hidden < 0 ? "unknown" : (item_hidden ? "HIDDEN" : "visible"));
     return 0;
 }
 
@@ -311,9 +367,12 @@ static mach_vm_address_t pill_addr(mach_port_t task) {
     static const char needle[] = "Active activity attributions changed";
     uint64_t str_addr = 0;
 
-    for (uint64_t off = 0; off < text_size; off += 0x100000) {
+    // Chunks overlap so a match on a chunk boundary is never split.
+    const uint64_t CHUNK = 0x100000, OVERLAP = 0x1000;
+
+    for (uint64_t off = 0; off < text_size && !str_addr; off += CHUNK - OVERLAP) {
         uint64_t chunk = text_size - off;
-        if (chunk > 0x100000) chunk = 0x100000;
+        if (chunk > CHUNK) chunk = CHUNK;
 
         vm_offset_t data; mach_msg_type_number_t cnt;
         if (mach_vm_read(task, text_start + off, chunk, &data, &cnt)) continue;
@@ -325,7 +384,6 @@ static mach_vm_address_t pill_addr(mach_port_t task) {
             }
         }
         mach_vm_deallocate(mach_task_self(), data, cnt);
-        if (str_addr) break;
     }
 
     if (!str_addr) {
@@ -337,9 +395,9 @@ static mach_vm_address_t pill_addr(mach_port_t task) {
     uint32_t str_pageoff = str_addr & 0xFFF;
 
     mach_vm_address_t found = 0;
-    for (uint64_t off = 0; off < text_size && !found; off += 0x100000) {
+    for (uint64_t off = 0; off < text_size && !found; off += CHUNK - OVERLAP) {
         uint64_t chunk = text_size - off;
-        if (chunk > 0x100000) chunk = 0x100000;
+        if (chunk > CHUNK) chunk = CHUNK;
 
         vm_offset_t data; mach_msg_type_number_t cnt;
         if (mach_vm_read(task, text_start + off, chunk, &data, &cnt)) continue;
@@ -351,16 +409,18 @@ static mach_vm_address_t pill_addr(mach_port_t task) {
             uint32_t adrp = insns[i];
             if ((adrp & 0x9F000000) != 0x90000000) continue;
 
-            uint64_t pc = text_start + off + i * 4;
+            uint64_t pc = text_start + off + (uint64_t)i * 4;
             uint64_t page = (pc & ~0xFFFULL) + adrp_imm(adrp);
             if (page != str_page) continue;
 
             uint32_t add = insns[i + 1];
             if ((add & 0xFFC00000) != 0x91000000) continue;
+            if (((add >> 5) & 0x1F) != (adrp & 0x1F)) continue;   // ADD Rn must equal ADRP Rd
             uint32_t add_imm = (add >> 10) & 0xFFF;
             if (add_imm != str_pageoff) continue;
 
-            uint64_t search_back = (off + i * 4 >= 0x2000) ? 0x2000 : off + i * 4;
+            uint64_t off_i = off + (uint64_t)i * 4;
+            uint64_t search_back = (off_i >= 0x2000) ? 0x2000 : off_i;
             vm_offset_t bdata; mach_msg_type_number_t bcnt;
             if (mach_vm_read(task, pc - search_back, search_back, &bdata, &bcnt) == 0) {
                 uint32_t *bi = (uint32_t *)bdata;
@@ -406,11 +466,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // WindowServer may not be up yet on an early-boot run. Do whatever each
+    // step allows instead of aborting the whole run; the AX feature flag, for
+    // one, needs no WindowServer.
     mach_port_t ws = task_for("WindowServer");
-    if (!ws) return 1;
-
-    mach_vm_address_t ga = glow_addr();
-    mach_vm_address_t da = dot_addr(ws);
+    mach_vm_address_t ga = ws ? glow_addr() : 0;
+    mach_vm_address_t da = ws ? dot_addr(ws) : 0;
 
     mach_port_t cc = task_for("ControlCenter");
     mach_vm_address_t pa = cc ? pill_addr(cc) : 0;
