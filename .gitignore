@@ -1,0 +1,3 @@
+clean-menubar
+*.o
+.DS_Store
