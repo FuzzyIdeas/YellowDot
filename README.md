@@ -2,7 +2,7 @@
 
 Keep the macOS menu bar clean by removing the recording dot, the sensor pill and the status glow.
 
-Requires **SIP off**. Tested on macOS 27.2 and 27.3.
+Needs System Integrity Protection reduced (see Requirements). Tested on macOS 27.2 and 27.3.
 
 ## What it removes
 
@@ -12,6 +12,15 @@ Requires **SIP off**. Tested on macOS 27.2 and 27.3.
 - **AX indicator**: the blue Live Activity pill listing apps with the Accessibility permission (macOS 27.3 and later)
 
 The glow, dot and pill last until reboot. The AX indicator persists across reboots.
+
+## Requirements
+
+The tool reads and patches the memory of WindowServer and ControlCenter, so it needs System Integrity Protection reduced. Two configurations work:
+
+- Full off: `csrutil disable`.
+- Narrower: `csrutil enable --without debug --without fs`, which keeps Kext Signing, NVRAM, Kernel Integrity and Authenticated Root on. It is enough for everything the tool removes.
+
+Set either one from recovery, then restart. The `csrutil` tool reports the narrower one as an unsupported configuration, so a future macOS may stop honouring it.
 
 ## Install
 
